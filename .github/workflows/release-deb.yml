@@ -1,28 +1,113 @@
-name: Trigger dev build
-# All build/test/publish happens on dev (the netlinux nightly host).
-# This GHA workflow is a thin trigger: on every push, sign and POST the
-# commit info to the apt-server webhook, which SSHes to dev and starts
-# a single-repo build for both bookworm and resolute suites.
-
-on:
+# Build manifest — replayed by the netlinux dev pipeline.
+# Not auto-triggered in GHA; use `gh workflow run release-deb.yml` to
+# run manually on a GitHub-hosted runner.
+name: Build .deb package (dual-suite)
+true:
   push:
-
+    branches:
+    - main
+permissions:
+  contents: write
 jobs:
-  trigger:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - target: bookworm
+          container: debian:bookworm
+        - target: resolute
+          container: ubuntu:26.04
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.container }}
     steps:
-      - name: Notify dev build pipeline
-        env:
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref }}
-          SECRET: ${{ secrets.WEBHOOK_SECRET }}
-        run: |
-          PAYLOAD=$(printf '{"repo":"%s","sha":"%s","ref":"%s"}' "$REPO" "$SHA" "$REF")
-          SIGNATURE=$(printf %s "$PAYLOAD" | openssl dgst -sha256 -hmac "$SECRET" -binary | xxd -p -c 256)
-          echo "Dispatching build for $REPO @ ${SHA:0:8} ($REF)"
-          curl -sSf -X POST \
-            -H "Content-Type: application/json" \
-            -H "X-Webhook-Signature: sha256=${SIGNATURE}" \
-            -d "$PAYLOAD" \
-            https://packages.netlinux.co.uk/webhook/build
+    - name: Bootstrap container
+      run: "apt-get update\napt-get install -y --no-install-recommends \\\n  ca-certificates curl git xz-utils zstd \\\n \
+        \ build-essential dpkg-dev sudo\n"
+    - uses: actions/checkout@v4
+    - name: Install system build dependencies
+      run: "apt-get update\napt-get install -y \\\n  build-essential cmake ninja-build \\\n  python3 python3-pip \\\n  pkg-config\
+        \ patchelf \\\n  checkinstall\n"
+    - name: Install Conan
+      run: 'pip install --break-system-packages "conan>=2.7.0,<3.0.0"
+
+        conan config install https://github.com/ultimaker/conan-config.git
+
+        conan profile detect --force
+
+        '
+    - name: Build CuraEngine with Conan
+      run: "conan install . --build=missing --update \\\n  -o '*:enable_arcus=False' \\\n  -o '*:enable_plugins=False' \\\n\
+        \  -o '*:with_cura_resources=False' \\\n  -o '*:shared=False'\ncmake --preset conan-release\ncmake --build --preset\
+        \ conan-release --parallel $(nproc)\n"
+    - name: Determine version
+      id: version
+      run: 'BASE_VER=$(grep ''^version:'' conandata.yml | head -1 | sed ''s/version: *"//;s/"//'')
+
+        REV=${{ github.run_number }}
+
+        echo "version=${BASE_VER}-${REV}netlinux1~${{ matrix.target }}1" >> "$GITHUB_OUTPUT"
+
+        echo "tag=v${BASE_VER}-${REV}netlinux1~${{ matrix.target }}1" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Stage binary with bundled libraries
+      run: "BINARY=$(find build -name CuraEngine -type f -executable | head -1)\necho \"Found: $BINARY\"\nfile \"$BINARY\"\
+        \n\n# Activate Conan runtime environment to resolve library paths\nsource build/Release/generators/conanrun.sh 2>/dev/null\
+        \ || true\n\n# Create staging layout\nmkdir -p staging/usr/bin staging/usr/lib/curaengine\n\n# Copy binary\ncp \"\
+        $BINARY\" staging/usr/bin/CuraEngine\nchmod 755 staging/usr/bin/CuraEngine\n\n# Find and bundle non-system shared\
+        \ libraries (from Conan)\nldd \"$BINARY\" | while read -r line; do\n  lib=$(echo \"$line\" | awk '{print $3}')\n \
+        \ [ -f \"$lib\" ] || continue\n  case \"$lib\" in\n    /home/runner/.conan2/*|/tmp/*)\n      echo \"Bundling: $lib\"\
+        \n      cp \"$lib\" staging/usr/lib/curaengine/\n      ;;\n  esac\ndone\n\n# Set RPATH so the binary finds bundled\
+        \ libs\npatchelf --set-rpath '/usr/lib/curaengine' staging/usr/bin/CuraEngine\n\n# Verify\necho \"=== Staged files\
+        \ ===\"\nfind staging -type f\necho \"=== ldd check ===\"\nLD_LIBRARY_PATH=staging/usr/lib/curaengine ldd staging/usr/bin/CuraEngine\n"
+    - name: Package with checkinstall
+      run: "checkinstall --default \\\n  --pkgname=curaengine \\\n  --pkgversion=\"${{ steps.version.outputs.version }}\"\
+        \ \\\n  --maintainer=\"graham@netlinux.co.uk\" \\\n  --requires=\"\" \\\n  --pakdir=. \\\n  --install=no \\\n  --fstrans=yes\
+        \ \\\n  bash -c 'mkdir -p /usr/bin /usr/lib/curaengine && cp -af staging/usr/bin/CuraEngine /usr/bin/CuraEngine &&\
+        \ cp -af staging/usr/lib/curaengine/* /usr/lib/curaengine/'\n"
+    - name: Repack .deb for reprepro compatibility
+      run: "DEB=$(ls curaengine_*.deb | head -1)\nchmod 666 \"$DEB\"\nmkdir repack && cd repack\nar x \"../$DEB\"\nfor f in\
+        \ *.zst; do\n  [ -f \"$f\" ] || continue\n  zstd -d \"$f\"\n  xz \"${f%.zst}\"\n  rm \"$f\"\ndone\nrm \"../$DEB\"\n\
+        ar rcs \"../$DEB\" debian-binary control.tar.xz data.tar.xz\n"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: deb-${{ matrix.target }}
+        path: '**/*.deb
+
+          '
+        if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: artifacts
+    - name: Compute tag
+      id: tag
+      run: echo "tag=v${{ github.run_number }}-dualsuite" >> "$GITHUB_OUTPUT"
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ steps.tag.outputs.tag }}
+        name: Build ${{ github.run_number }} (bookworm + resolute)
+        body: 'Dual-suite build from commit ${{ github.sha }}.
+
+          Both ~bookworm1 and ~resolute1 .debs are attached.
+
+          '
+        files: artifacts/**/*.deb
+        fail_on_unmatched_files: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Notify package repository
+      run: "sleep 5\nPAYLOAD='{\"repo\":\"netlinux-ai/curaengine\",\"tag\":\"${{ steps.tag.outputs.tag }}\"}'\nSIGNATURE=$(echo\
+        \ -n \"$PAYLOAD\" \\\n  | openssl dgst -sha256 -hmac \"${{ secrets.WEBHOOK_SECRET }}\" -binary \\\n  | xxd -p -c 256)\n\
+        curl -sf -X POST \\\n  -H \"Content-Type: application/json\" \\\n  -H \"X-Webhook-Signature: sha256=${SIGNATURE}\"\
+        \ \\\n  -d \"$PAYLOAD\" \\\n  https://packages.netlinux.co.uk/webhook/update-repo\n"
+'on':
+  workflow_dispatch: null
